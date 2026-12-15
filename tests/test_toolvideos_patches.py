@@ -1,6 +1,8 @@
 """Offline regression tests for Tool-Videos production patches."""
 from __future__ import annotations
 
+import atexit
+import json
 import os
 from pathlib import Path
 import sys
@@ -12,6 +14,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+_TEST_HOME = tempfile.TemporaryDirectory(prefix="muse-tv-patches-")
+atexit.register(_TEST_HOME.cleanup)
+os.environ.setdefault("MUSE2API_HOME", _TEST_HOME.name)
+os.environ.setdefault("MUSE2API_PROFILE_ROOT", _TEST_HOME.name)
+os.environ.setdefault("MUSE2API_KEY", "test-only")
+
+import app
 import config
 
 
@@ -90,6 +99,49 @@ class ConfigPatchTests(unittest.TestCase):
             os.path.join(fake_local, "Microsoft", "Edge", "Application", "msedge.exe"),
             candidates,
         )
+
+
+class PromptAndMetadataPatchTests(unittest.TestCase):
+    def test_build_image_prompt_preserves_product_text_by_default(self):
+        req = app.ImageRequest(
+            prompt="Hold GRU-XaCarb sachet in garden",
+            images=["data:image/png;base64,AAAA"],
+            size="9:16",
+        )
+        out = app.build_image_prompt(req, ["image"])
+        self.assertNotIn("纯净画面要求", out)
+        self.assertNotIn("去除参考图中的所有文字", out)
+        self.assertIn("9:16", out)
+
+    def test_build_image_prompt_allows_explicit_strip_reference_text(self):
+        req = app.ImageRequest(
+            prompt="Clean background",
+            images=["data:image/png;base64,AAAA"],
+            strip_reference_text=True,
+        )
+        out = app.build_image_prompt(req, ["image"])
+        self.assertIn("纯净画面要求", out)
+
+    def test_build_image_prompt_respects_cfg_strip_ref_text_toggle(self):
+        with patch.object(app.CFG, "strip_ref_text", True):
+            req_default = app.ImageRequest(
+                prompt="Default follows env toggle",
+                images=["data:image/png;base64,AAAA"],
+            )
+            self.assertIn("纯净画面要求", app.build_image_prompt(req_default, ["image"]))
+            req_override_off = app.ImageRequest(
+                prompt="Explicit false overrides env toggle",
+                images=["data:image/png;base64,AAAA"],
+                strip_reference_text=False,
+            )
+            self.assertNotIn("纯净画面要求", app.build_image_prompt(req_override_off, ["image"]))
+
+    def test_fork_metadata_version_json_and_repo_slug(self):
+        self.assertEqual(app.REPO_SLUG, "thinhlai06/muse2api")
+        self.assertEqual(app.REPO_URL, "https://github.com/thinhlai06/muse2api")
+        meta = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["version"], "1.6.15-tv.1")
+        self.assertEqual(meta["repo"], "https://github.com/thinhlai06/muse2api")
 
 
 if __name__ == "__main__":

@@ -589,6 +589,7 @@ class ImageRequest(BaseModel):
     audios: list | None = None
     files: list | None = None
     reference_image: str | None = None
+    strip_reference_text: bool | None = None
     async_: bool = Field(False, alias="async")
 
 
@@ -841,7 +842,12 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
     elif r.size:
         parts.append(f"尺寸/比例：{r.size}")
 
-    if has_ref and "image" in kinds:
+    strip_text = (
+        r.strip_reference_text
+        if r.strip_reference_text is not None
+        else CFG.strip_ref_text
+    )
+    if has_ref and "image" in kinds and strip_text:
         parts.append("【纯净画面要求】：彻底清除并去除参考图中的所有文字、水印、签名、角标及Logo标记（clean image without any watermark, text, or logo），输出绝对纯净无字画面")
 
     if r.extra:
@@ -3165,7 +3171,7 @@ def get_keepalive_status(_=Depends(auth)):
 
 
 # ------------------------- 仓库实时更新检测、通知与一键在线升级 -------------------------
-REPO_SLUG = os.environ.get("MUSE2API_REPOSITORY", "czg86389-hub/muse2api")
+REPO_SLUG = os.environ.get("MUSE2API_REPOSITORY", "thinhlai06/muse2api")
 if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", REPO_SLUG):
     raise ValueError("Invalid MUSE2API_REPOSITORY")
 REPO_REF = os.environ.get("MUSE2API_REPO_REF", "main")
