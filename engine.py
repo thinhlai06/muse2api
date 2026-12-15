@@ -369,6 +369,27 @@ class MuseEngine:
     def _debug_url(self):
         return f"http://127.0.0.1:{self.cfg.cdp_port}/json/version"
 
+    def _chromium_launch_args(self) -> list[str]:
+        return [
+            self.cfg.chromium,
+            "--headless=new", "--no-sandbox", "--disable-gpu",
+            "--disable-dev-shm-usage", "--disable-background-networking",
+            "--no-first-run", "--no-default-browser-check",
+            "--autoplay-policy=no-user-gesture-required",
+            "--disable-quic",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--window-size=1440,2400",
+            f"--remote-debugging-port={self.cfg.cdp_port}",
+            "--remote-allow-origins=*",
+            f"--user-data-dir={self.cfg.profile_dir}",
+            "about:blank",
+        ]
+
+    def _proxy_bypass_list(self) -> str:
+        if getattr(self.cfg, "bypass_media_cdn", True):
+            return "<-loopback>;*.fbcdn.net;*.cdninstagram.com"
+        return "<-loopback>"
+
     def start(self):
         with self._start_lock:
             if self.proc and self.proc.poll() is None and self.browser:
@@ -376,18 +397,7 @@ class MuseEngine:
             env = dict(os.environ)
             env.setdefault("HOME", self.cfg.home_dir)
             env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
-            args = [
-                self.cfg.chromium,
-                "--headless=new", "--no-sandbox", "--disable-gpu",
-                "--disable-dev-shm-usage", "--disable-background-networking",
-                "--no-first-run", "--no-default-browser-check",
-                "--autoplay-policy=no-user-gesture-required",
-                "--window-size=1440,2400",
-                f"--remote-debugging-port={self.cfg.cdp_port}",
-                "--remote-allow-origins=*",
-                f"--user-data-dir={self.cfg.profile_dir}",
-                "about:blank",
-            ]
+            args = self._chromium_launch_args()
             # 尝试复用已有健康 CDP
             if not self.proc:
                 try:
@@ -540,7 +550,7 @@ class MuseEngine:
                     self._proxy_relays.add(relay)
                 res = self.browser.send("Target.createBrowserContext", {
                     "proxyServer": relay.url,
-                    "proxyBypassList": "<-loopback>",
+                    "proxyBypassList": self._proxy_bypass_list(),
                 })
             else:
                 res = self.browser.send("Target.createBrowserContext")
@@ -565,6 +575,22 @@ class MuseEngine:
                 "behavior": "allow", "downloadPath": self._new_download_dir(),
                 "browserContextId": ctx_id,
             })
+            if proxy:
+                tz = (getattr(self.cfg, "proxy_timezone", "America/Los_Angeles") or "").strip() or "America/Los_Angeles"
+                try:
+                    page.send("Emulation.setTimezoneOverride", {"timezoneId": tz})
+                except Exception:
+                    pass
+                try:
+                    page.send("Emulation.setLocaleOverride", {"locale": "en-US"})
+                except Exception:
+                    pass
+                try:
+                    page.send("Network.setExtraHTTPHeaders", {
+                        "headers": {"Accept-Language": "en-US,en;q=0.9"},
+                    })
+                except Exception:
+                    pass
             return page
         except Exception:
             if page:

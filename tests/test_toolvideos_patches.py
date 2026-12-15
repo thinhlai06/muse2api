@@ -22,6 +22,7 @@ os.environ.setdefault("MUSE2API_KEY", "test-only")
 
 import app
 import config
+import engine
 
 
 class ConfigPatchTests(unittest.TestCase):
@@ -142,6 +143,154 @@ class PromptAndMetadataPatchTests(unittest.TestCase):
         meta = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["version"], "1.6.15-tv.1")
         self.assertEqual(meta["repo"], "https://github.com/thinhlai06/muse2api")
+
+
+class EngineProxyAndLeakGuardTests(unittest.TestCase):
+    def test_chromium_args_block_quic_and_non_proxied_webrtc(self):
+        eng = engine.MuseEngine(config.Config())
+        args = eng._chromium_launch_args()
+        self.assertIn("--disable-quic", args)
+        self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", args)
+        self.assertEqual(args[0], eng.cfg.chromium)
+        self.assertEqual(args[-1], "about:blank")
+
+    def test_proxy_bypass_list_bypasses_fbcdn_by_default_and_toggles_off(self):
+        cfg_on = config.Config(bypass_media_cdn=True)
+        bypass_on = engine.MuseEngine(cfg_on)._proxy_bypass_list()
+        self.assertEqual(bypass_on, "<-loopback>;*.fbcdn.net;*.cdninstagram.com")
+        cfg_off = config.Config(bypass_media_cdn=False)
+        self.assertEqual(engine.MuseEngine(cfg_off)._proxy_bypass_list(), "<-loopback>")
+
+    def test_open_page_applies_timezone_and_bypass_list_only_when_proxied(self):
+        with tempfile.TemporaryDirectory(prefix="muse-tv-eng-") as tmp:
+            cfg = config.Config(
+                base_dir=tmp,
+                profile_root=tmp,
+                bypass_media_cdn=True,
+                proxy_timezone="America/Los_Angeles",
+            )
+            eng = engine.MuseEngine(cfg)
+
+            browser_calls = []
+            page_calls = []
+
+            class FakeBrowser:
+                def send(self, method, params=None):
+                    browser_calls.append((method, params))
+                    if method == "Target.createBrowserContext":
+                        return {"result": {"browserContextId": "ctx-1"}}
+                    if method == "Target.createTarget":
+                        return {"result": {"targetId": "tgt-1"}}
+                    return {"result": {}}
+
+            class FakePage:
+                def __init__(self, ws_url, timeout=180):
+                    self.ws_url = ws_url
+
+                def send(self, method, params=None):
+                    page_calls.append((method, params))
+                    return {"result": {}}
+
+                def close(self):
+                    pass
+
+            class FakeRelay:
+                def __init__(self, proxy_cfg):
+                    self.url = "http://127.0.0.1:59999"
+
+                def close(self):
+                    pass
+
+            eng.browser = FakeBrowser()
+            with patch.object(engine, "CDP", FakePage), \
+                 patch.object(engine, "HTTPProxyRelay", FakeRelay):
+                # 1. Proxied call
+                page = eng._open_page({"server": "http://127.0.0.1:8080"})
+                eng.page = page
+                try:
+                    ctx_call = next(p for m, p in browser_calls if m == "Target.createBrowserContext")
+                    self.assertEqual(ctx_call["proxyServer"], "http://127.0.0.1:59999")
+                    self.assertEqual(ctx_call["proxyBypassList"], "<-loopback>;*.fbcdn.net;*.cdninstagram.com")
+                    self.assertIn(
+                        ("Emulation.setTimezoneOverride", {"timezoneId": "America/Los_Angeles"}),
+                        page_calls,
+                    )
+                    self.assertIn(
+                        ("Emulation.setLocaleOverride", {"locale": "en-US"}),
+                        page_calls,
+                    )
+                    self.assertIn(
+                        ("Network.setExtraHTTPHeaders", {"headers": {"Accept-Language": "en-US,en;q=0.9"}}),
+                        page_calls,
+                    )
+                finally:
+                    eng.close_current_page()
+
+                # 2. Direct (non-proxied) call
+                browser_calls.clear()
+                page_calls.clear()
+                page = eng._open_page(None)
+                eng.page = page
+                try:
+                    ctx_call = next(p for m, p in browser_calls if m == "Target.createBrowserContext")
+                    self.assertIsNone(ctx_call)
+                    methods = [m for m, _ in page_calls]
+                    self.assertNotIn("Emulation.setTimezoneOverride", methods)
+                    self.assertNotIn("Emulation.setLocaleOverride", methods)
+                    self.assertNotIn("Network.setExtraHTTPHeaders", methods)
+                finally:
+                    eng.close_current_page()
+
+    def test_open_page_ignores_non_fatal_emulation_cdp_errors(self):
+        with tempfile.TemporaryDirectory(prefix="muse-tv-eng-err-") as tmp:
+            cfg = config.Config(base_dir=tmp, profile_root=tmp, proxy_timezone="America/Chicago")
+            eng = engine.MuseEngine(cfg)
+            seen = []
+
+            class FakeBrowser:
+                def send(self, method, params=None):
+                    if method == "Target.createBrowserContext":
+                        return {"result": {"browserContextId": "ctx-err"}}
+                    if method == "Target.createTarget":
+                        return {"result": {"targetId": "tgt-err"}}
+                    return {"result": {}}
+
+            class StubPage:
+                def __init__(self, ws_url, timeout=180):
+                    pass
+
+                def send(self, method, params=None):
+                    seen.append(method)
+                    if method in (
+                        "Emulation.setTimezoneOverride",
+                        "Emulation.setLocaleOverride",
+                        "Network.setExtraHTTPHeaders",
+                    ):
+                        raise RuntimeError(f"unsupported stub method: {method}")
+                    return {"result": {}}
+
+                def close(self):
+                    pass
+
+            class FakeRelay:
+                def __init__(self, proxy_cfg):
+                    self.url = "http://127.0.0.1:59998"
+
+                def close(self):
+                    pass
+
+            eng.browser = FakeBrowser()
+            with patch.object(engine, "CDP", StubPage), \
+                 patch.object(engine, "HTTPProxyRelay", FakeRelay):
+                page = eng._open_page({"server": "http://127.0.0.1:8080"})
+                eng.page = page
+                try:
+                    self.assertIsNotNone(page)
+                    self.assertIn("Emulation.setTimezoneOverride", seen)
+                    self.assertIn("Emulation.setLocaleOverride", seen)
+                    self.assertIn("Network.setExtraHTTPHeaders", seen)
+                finally:
+                    eng.close_current_page()
 
 
 if __name__ == "__main__":
