@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -291,6 +294,109 @@ class EngineProxyAndLeakGuardTests(unittest.TestCase):
                     self.assertIn("Network.setExtraHTTPHeaders", seen)
                 finally:
                     eng.close_current_page()
+
+
+class ReleaseZipBuilderTests(unittest.TestCase):
+    def _make_repo_fixture(self, dest: Path) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        for py in ROOT.glob("*.py"):
+            shutil.copy2(py, dest / py.name)
+        for name in ("admin.html", "version.json", "requirements.txt", "LICENSE", "README.md"):
+            shutil.copy2(ROOT / name, dest / name)
+        shutil.copytree(ROOT / "web", dest / "web")
+        shutil.copytree(ROOT / "extension", dest / "extension")
+        (dest / "tools").mkdir(exist_ok=True)
+        shutil.copy2(
+            ROOT / "tools" / "muse2api_cookie_importer.user.js",
+            dest / "tools" / "muse2api_cookie_importer.user.js",
+        )
+        return dest
+
+    def test_build_release_zip_includes_runtime_files_and_excludes_secrets(self):
+        from tools.build_release_zip import build_release_zip
+
+        with tempfile.TemporaryDirectory(prefix="muse-tv-zip-") as tmp:
+            tmp_path = Path(tmp)
+            src_repo = self._make_repo_fixture(tmp_path / "src_repo")
+            # Plant decoys that must never be bundled
+            (src_repo / ".env").write_text("MUSE2API_KEY=secret\n", encoding="utf-8")
+            (src_repo / "data").mkdir()
+            (src_repo / "data" / "accounts.json").write_text("[]", encoding="utf-8")
+            (src_repo / "data" / "tasks.json").write_text("[]", encoding="utf-8")
+            (src_repo / "venv").mkdir()
+            (src_repo / "venv" / "pyvenv.cfg").write_text("home=x\n", encoding="utf-8")
+            (src_repo / ".git").mkdir()
+            (src_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (src_repo / "__pycache__").mkdir()
+            (src_repo / "__pycache__" / "app.cpython-310.pyc").write_bytes(b"\x00\x00")
+
+            zip_path, sha_path = build_release_zip(src_repo, tmp_path / "dist")
+            self.assertEqual(zip_path.name, "muse2api-app.zip")
+            self.assertEqual(sha_path.name, "muse2api-app.zip.sha256")
+            self.assertTrue(zip_path.is_file())
+            self.assertTrue(sha_path.is_file())
+
+            with zipfile.ZipFile(zip_path) as zf:
+                names = zf.namelist()
+            name_set = set(names)
+            self.assertTrue(all("\\" not in n for n in names))
+            self.assertLessEqual(
+                {
+                    "app.py",
+                    "engine.py",
+                    "config.py",
+                    "proxy.py",
+                    "store.py",
+                    "cdp.py",
+                    "admin.html",
+                    "version.json",
+                    "requirements.txt",
+                    "LICENSE",
+                    "README.md",
+                    "tools/muse2api_cookie_importer.user.js",
+                    "web/index.html",
+                    "extension/manifest.json",
+                },
+                name_set,
+            )
+            self.assertFalse(
+                any(
+                    n.startswith(("data/", "venv/", ".git/", "__pycache__/", "tests/"))
+                    or n == ".env"
+                    or n.endswith(".pyc")
+                    or n.endswith("accounts.json")
+                    for n in names
+                )
+            )
+            expected_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+            self.assertEqual(
+                sha_path.read_text(encoding="utf-8"),
+                f"{expected_sha}  muse2api-app.zip\n",
+            )
+
+    def test_build_release_zip_is_deterministic(self):
+        from tools.build_release_zip import build_release_zip
+
+        with tempfile.TemporaryDirectory(prefix="muse-tv-det-") as tmp:
+            tmp_path = Path(tmp)
+            src_repo = self._make_repo_fixture(tmp_path / "src_repo")
+            zip1, sha1 = build_release_zip(src_repo, tmp_path / "dist1")
+            zip2, sha2 = build_release_zip(src_repo, tmp_path / "dist2")
+            self.assertEqual(zip1.read_bytes(), zip2.read_bytes())
+            self.assertEqual(sha1.read_text(encoding="utf-8"), sha2.read_text(encoding="utf-8"))
+
+    def test_build_release_zip_hard_fails_on_forbidden_file_inside_bundled_dir(self):
+        from tools.build_release_zip import build_release_zip
+
+        for rel in ("web/.env", "web/accounts.json", "extension/__pycache__/x.pyc", "web/bad.pyc"):
+            with self.subTest(forbidden=rel), tempfile.TemporaryDirectory(prefix="muse-tv-bad-") as tmp:
+                tmp_path = Path(tmp)
+                src_repo = self._make_repo_fixture(tmp_path / "src_repo")
+                target = src_repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"forbidden")
+                with self.assertRaises(ValueError):
+                    build_release_zip(src_repo, tmp_path / "dist")
 
 
 if __name__ == "__main__":
