@@ -36,6 +36,22 @@ def _env(key: str, default: str) -> str:
     return os.environ.get(key, default)
 
 
+def _WINDOWS_BROWSER_CANDIDATES() -> list[str]:
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    ]
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        candidates.extend([
+            os.path.join(local_app_data, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(local_app_data, "Microsoft", "Edge", "Application", "msedge.exe"),
+        ])
+    return candidates
+
+
 def _detect_chromium() -> str:
     """优先使用 MUSE2API_CHROMIUM；若未设置或路径不存在，则自动探测系统已安装的 Chromium/Chrome。"""
     configured = os.environ.get("MUSE2API_CHROMIUM", "").strip()
@@ -51,9 +67,7 @@ def _detect_chromium() -> str:
         "chromium-browser",
         "google-chrome",
         "chrome",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        *_WINDOWS_BROWSER_CANDIDATES(),
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     ]
     for c in candidates:
@@ -138,8 +152,25 @@ class Config:
     media_retention_days: int = field(
         default_factory=lambda: max(0, int(_env("MUSE2API_MEDIA_RETENTION_DAYS", "0"))))
 
+    # Tool-Videos production patches:
+    # 1. Separate persistent data dir (accounts.json, media/, downloads/, tasks.json) from app dir
+    data_dir_override: str = field(
+        default_factory=lambda: _env("MUSE2API_DATA_DIR", "").strip())
+    # 2. Preserve text/logos on reference images by default; set MUSE2API_STRIP_REF_TEXT=1 for upstream behavior
+    strip_ref_text: bool = field(
+        default_factory=lambda: _env("MUSE2API_STRIP_REF_TEXT", "0").strip() == "1")
+    # 3. Direct-download Meta media CDN (*.fbcdn.net / *.cdninstagram.com) outside residential proxy by default
+    bypass_media_cdn: bool = field(
+        default_factory=lambda: _env("MUSE2API_BYPASS_MEDIA_CDN", "1").strip() != "0")
+    # 4. Proxy browser timezone override (IANA tz)
+    proxy_timezone: str = field(
+        default_factory=lambda: _env("MUSE2API_PROXY_TIMEZONE", "America/Los_Angeles").strip() or "America/Los_Angeles")
+
     @property
     def data_dir(self) -> str:
+        override = self.data_dir_override.strip()
+        if override:
+            return os.path.abspath(override)
         return os.path.join(self.base_dir, "data")
 
     @property
