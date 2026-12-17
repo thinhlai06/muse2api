@@ -329,6 +329,8 @@ class MuseEngine:
         self._contexts_lock = threading.Lock()
         self._proxy_relays: set[HTTPProxyRelay] = set()
         self._download_dirs: set[str] = set()
+        self._idle_sessions: dict[str, dict] = {}
+        self._stopping = False
         self.proxy_resolver = None
         self._last_http_renew: dict[str, float] = {}
         self._log = None
@@ -392,6 +394,8 @@ class MuseEngine:
 
     def start(self):
         with self._start_lock:
+            with self._contexts_lock:
+                self._stopping = False
             if self.proc and self.proc.poll() is None and self.browser:
                 return
             env = dict(os.environ)
@@ -463,7 +467,13 @@ class MuseEngine:
 
     def stop(self):
         with self._start_lock:
+            with self._contexts_lock:
+                self._stopping = True
+                parked = list(self._idle_sessions.values())
+                self._idle_sessions.clear()
             self._close_page()
+            for sess in parked:
+                self._dispose_session(sess)
             if self.browser:
                 with self._contexts_lock:
                     for ctx_id in list(self._active_contexts):
@@ -502,6 +512,98 @@ class MuseEngine:
             self._download_dirs.add(directory)
         return directory
 
+    def _dispose_session(self, session: dict):
+        p = session.get("page")
+        ctx_id = session.get("context_id")
+        if p:
+            try:
+                p.close()
+            except Exception:
+                pass
+        if ctx_id and self.browser:
+            try:
+                self.browser.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
+            except Exception:
+                pass
+            with self._contexts_lock:
+                self._active_contexts.discard(ctx_id)
+        relay = session.get("proxy_relay")
+        if relay:
+            try:
+                relay.close()
+            except Exception:
+                pass
+            with self._contexts_lock:
+                self._proxy_relays.discard(relay)
+        directory = session.get("download_dir")
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+            with self._contexts_lock:
+                self._download_dirs.discard(directory)
+
+    @staticmethod
+    def _cookie_sig(cookies: dict | None) -> str:
+        if not cookies:
+            return ""
+        core = [(k, str(cookies[k])) for k in ("hatch_sess", "__Host-hatch_one_tap") if k in cookies]
+        items = core if core else sorted((str(k), str(v)) for k, v in cookies.items())
+        raw = "\n".join(f"{k}={v}" for k, v in items).encode("utf-8", errors="ignore")
+        return hashlib.sha256(raw).hexdigest()
+
+    def park_current_page(self, account_id: str | None):
+        """Return a healthy per-account BrowserContext to the warm pool so subsequent
+        requests on another worker thread reuse Chromium's HTTP cache without re-downloading
+        10-15 MB of muse.ai JS/CSS over the residential proxy."""
+        local = self._ensure_local()
+        p = getattr(local, "page", None)
+        ctx_id = getattr(local, "current_context_id", None)
+        cur_acc = getattr(local, "current_acc_id", None)
+        if not (account_id and p and ctx_id and cur_acc == account_id and self.browser):
+            self._close_page()
+            return
+        session = {
+            "account_id": account_id,
+            "page": p,
+            "context_id": ctx_id,
+            "proxy_relay": getattr(local, "proxy_relay", None),
+            "proxy_config": copy.deepcopy(getattr(local, "proxy_config", None)),
+            "cookie_sig": getattr(local, "cookie_sig", None),
+            "download_dir": getattr(local, "download_dir", None),
+        }
+        # Detach from thread-local before parking so this thread never closes the pooled page.
+        local.page = None
+        local.current_context_id = None
+        local.current_acc_id = None
+        local.proxy_relay = None
+        local.proxy_config = None
+        local.cookie_sig = None
+        local.download_dir = None
+
+        evicted: list[dict] = []
+        max_idle = max(4, int(getattr(self.cfg, "max_concurrency", 2) or 2) * 2)
+        with self._contexts_lock:
+            if self._stopping or not self.browser:
+                evicted.append(session)
+            else:
+                prev = self._idle_sessions.pop(account_id, None)
+                if prev is not None:
+                    evicted.append(prev)
+                self._idle_sessions[account_id] = session
+                while len(self._idle_sessions) > max_idle:
+                    oldest_key = next(iter(self._idle_sessions))
+                    evicted.append(self._idle_sessions.pop(oldest_key))
+        for old in evicted:
+            self._dispose_session(old)
+
+    def close_account_session(self, account_id: str | None):
+        """Immediately destroy any warm idle session for this account (e.g. proxy/cookie change or delete)."""
+        if not account_id:
+            return
+        with self._contexts_lock:
+            sess = self._idle_sessions.pop(account_id, None)
+        if sess is not None:
+            self._dispose_session(sess)
+
     def _close_page(self):
         """关闭当前线程专属的页面并销毁隔离的 BrowserContext，彻底释放内存与 Session。"""
         p = self.page
@@ -529,6 +631,7 @@ class MuseEngine:
                 self._proxy_relays.discard(relay)
             local.proxy_relay = None
         local.proxy_config = None
+        local.cookie_sig = None
         directory = getattr(local, "download_dir", None)
         if directory:
             shutil.rmtree(directory, ignore_errors=True)
@@ -569,6 +672,15 @@ class MuseEngine:
             ws_url = f"ws://127.0.0.1:{self.cfg.cdp_port}/devtools/page/{target_id}"
             page = CDP(ws_url, timeout=180)
             page.send("Network.enable")
+            try:
+                page.send("Network.setBlockedURLs", {"urls": [
+                    "*.woff", "*.woff2", "*.ttf", "*.otf",
+                    "*sentry.io*", "*datadoghq.com*", "*segment.io*",
+                    "*doubleclick.net*", "*google-analytics.com*",
+                    "*googletagmanager.com*", "*connect.facebook.net*",
+                ]})
+            except Exception:
+                pass
             page.send("Page.enable")
             page.send("Runtime.enable")
             page.send("Browser.setDownloadBehavior", {
@@ -1130,20 +1242,42 @@ class MuseEngine:
         except Exception as e:  # noqa: BLE001
             log.warning("保存轮换后的 cookie 失败 %s: %s", account_id, e)
 
-    def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
+    def ensure_page(self, cookies: dict, expires: dict | None = None,
+                    account_id: str | None = None, use_pool: bool = True):
         resolver = getattr(self, "proxy_resolver", None)
         local = self._ensure_local()
+        cookie_sig = self._cookie_sig(cookies)
         # A lease snapshots routing; a concurrent config edit must never change its exit.
         proxy = copy.deepcopy(local.proxy_snapshot if hasattr(local, "proxy_snapshot")
                               else resolver(account_id) if resolver and account_id else None)
         if (self.page is not None
                 and getattr(self._ensure_local(), "proxy_config", None) == proxy
+                and getattr(self._ensure_local(), "cookie_sig", None) == cookie_sig
                 and (account_id is None or getattr(self, "current_acc_id", None) == account_id)):
             try:
                 if self.page.js("!!document.querySelector('textarea')") and self._wait_ws_ready(self.page, timeout=8.0):
                     return self.page
             except Exception:
                 pass
+        if use_pool and self.page is None and account_id:
+            with self._contexts_lock:
+                parked = self._idle_sessions.pop(account_id, None)
+            if parked is not None:
+                if parked.get("proxy_config") == proxy and parked.get("cookie_sig") == cookie_sig:
+                    local.page = parked["page"]
+                    local.current_context_id = parked["context_id"]
+                    local.current_acc_id = account_id
+                    local.proxy_relay = parked.get("proxy_relay")
+                    local.proxy_config = parked.get("proxy_config")
+                    local.cookie_sig = parked.get("cookie_sig")
+                    local.download_dir = parked.get("download_dir")
+                    try:
+                        if self.page.js("!!document.querySelector('textarea')") and self._wait_ws_ready(self.page, timeout=6.0):
+                            return self.page
+                    except Exception:
+                        pass
+                else:
+                    self._dispose_session(parked)
         self._close_page()
         # 仅当距离上次 HTTP 续签超过 10 分钟时才在主链路调用 /api/session，避免每次切号重复阻塞
         last_map = getattr(self, "_last_http_renew", None)
@@ -1179,6 +1313,7 @@ class MuseEngine:
         page = self._open_page(proxy=proxy) if proxy else self._open_page()
         self.page = page  # Cleanup must also own pages that never become ready.
         self._ensure_local().proxy_config = proxy
+        self._ensure_local().cookie_sig = self._cookie_sig(cookies)
         self._apply_cookies(page, cookies, expires)
         page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
         _raw_lw = getattr(self.cfg, "login_wait", None)
@@ -1316,7 +1451,7 @@ class MuseEngine:
         # inheriting stale UI and keeps account cookies strictly isolated.
         self._close_page()
         try:
-            self.ensure_page(cookies, expires, account_id=account_id)
+            self.ensure_page(cookies, expires, account_id=account_id, use_pool=False)
             self._quota_click(self._QUOTA_SETTINGS_JS, '找不到设置入口（Settings／設定／设置）')
             self._quota_click(self._QUOTA_MENU_JS, '设置菜单未出现可识别的设置项')
             deadline = time.monotonic() + 12.0

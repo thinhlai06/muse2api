@@ -65,7 +65,13 @@ from store import (
     needs_one_tap_renewal,
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from proxy import normalize_server, request_proxy_context, split_proxy_url
+from proxy import (
+    get_proxy_traffic_stats,
+    normalize_server,
+    request_proxy_context,
+    reset_proxy_traffic_stats,
+    split_proxy_url,
+)
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 
@@ -281,12 +287,19 @@ def _account_operation(aid: str):
             raise HTTPException(409, "账号正在执行任务或检测，请稍后再试")
         ACCOUNT_POOL.busy_accounts.add(aid)
         account = copy.deepcopy(account)
+    ok_to_park = True
     try:
         _bind_account_proxy(account)
         yield account
+    except BaseException:
+        ok_to_park = False
+        raise
     finally:
         try:
-            engine.close_current_page()
+            if ok_to_park and hasattr(engine, "park_current_page"):
+                engine.park_current_page(aid)
+            else:
+                engine.close_current_page()
         finally:
             _clear_account_proxy()
             ACCOUNT_POOL.release(aid)
@@ -472,6 +485,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         last_exc = None
         leased_id = None
         slot_acquired = False
+        healthy_done = False
         try:
             slot_acquired = GEN_LOCK.acquire(timeout=timeout)
             if not slot_acquired:
@@ -481,6 +495,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 if stop_event.is_set():
                     return
                 if attempt > 0:
+                    engine.close_current_page()
                     if leased_id:
                         ACCOUNT_POOL.release(leased_id)
                         leased_id = None
@@ -524,6 +539,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if cur_id:
                         store.mark(cur_id, True, "")
                         _sync_cookies(cur_id)
+                    healthy_done = True
                     return
                 except MuseAuthError as exc:
                     last_exc = exc
@@ -546,9 +562,12 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
             q.put(("error", exc))
         finally:
             try:
+                if healthy_done and leased_id and not stop_event.is_set() and hasattr(engine, "park_current_page"):
+                    engine.park_current_page(leased_id)
+                else:
+                    engine.close_current_page()
                 if leased_id:
                     ACCOUNT_POOL.release(leased_id)
-                engine.close_current_page()
             except Exception as exc:
                 log.warning("对话清理失败: %s", type(exc).__name__)
             finally:
@@ -1428,6 +1447,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 else:
                     time.sleep(BUSY_RETRY_DELAY)
             if attempt > 0:
+                engine.close_current_page()
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
                     ACCOUNT_POOL.release(old_id)
@@ -1464,6 +1484,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       reference_image=reference_image, **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
+                if hasattr(engine, "park_current_page") and not cancelled():
+                    engine.park_current_page(cur_acc["id"])
                 return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
                 if cancelled():
@@ -1480,9 +1502,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             raise first_busy
         raise last_exc
     finally:
+        engine.close_current_page()
         if cur_acc:
             ACCOUNT_POOL.release(cur_acc.get("id"))
-        engine.close_current_page()
         _clear_account_proxy()
 
 
@@ -2524,6 +2546,8 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                     changes["proxy_status"] = dict(receipt["result"])
                     changes["note"] = "代理配置已保存，账号浏览器状态待测试"
                 engine._last_http_renew.pop(aid, None)
+                if hasattr(engine, "close_account_session"):
+                    engine.close_account_session(aid)
             _PROXY_TEST_RECEIPTS.pop(aid, None)
         acc = store.update_account(aid, **changes)
         return store.public_account(acc)
@@ -2583,11 +2607,15 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
 
 @app.delete("/admin/accounts/{aid}")
 def del_account(aid: str, _=Depends(auth)):
-    ok = store.delete_account(aid)
-    if not ok:
-        raise HTTPException(404, "账号不存在")
     with ACCOUNT_POOL.cond:
+        if aid in ACCOUNT_POOL.busy_accounts:
+            raise HTTPException(409, "账号正在执行任务，请稍后再试")
+        ok = store.delete_account(aid)
+        if not ok:
+            raise HTTPException(404, "账号不存在")
         _PROXY_TEST_RECEIPTS.pop(aid, None)
+    if hasattr(engine, "close_account_session"):
+        engine.close_account_session(aid)
     return {"deleted": True, "id": aid}
 
 
@@ -2624,9 +2652,11 @@ async def test_account(aid: str, _=Depends(auth)):
                         "synced": synced, "quota": quota,
                         "quota_error": quota_error}
             except MuseAuthError as exc:
+                engine.close_current_page()
                 store.mark(aid, False, str(exc)[:200])
                 return {"ok": False, "message": str(exc)[:200]}
             except Exception as exc:  # noqa: BLE001
+                engine.close_current_page()
                 store.touch_keepalive(aid, None, f"测试未确认（保留账号状态）: {str(exc)[:200]}")
                 return {"ok": False, "message": str(exc)[:200]}
 
@@ -2653,14 +2683,30 @@ def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
            if _pos(v)}
     # 补入的是「全新会话」的 cookie，有效期估算锚点必须重置到当下，
     # 否则会沿用旧会话的锚点，把剩余天数算少。
-    acc = store.update_account(aid, cookies=cookies, ok=None,
-                               note="已更新 cookie",
-                               expiry_anchor=int(time.time()),
-                               cookies_exp=exp or None)
+    with ACCOUNT_POOL.cond:
+        if aid in ACCOUNT_POOL.busy_accounts:
+            raise HTTPException(409, "账号正在执行任务，请稍后再试")
+        acc = store.update_account(aid, cookies=cookies, ok=None,
+                                   note="已更新 cookie",
+                                   expiry_anchor=int(time.time()),
+                                   cookies_exp=exp or None)
     if not acc:
         raise HTTPException(404, "账号不存在")
+    if hasattr(engine, "close_account_session"):
+        engine.close_account_session(aid)
     return {"ok": True, "id": aid, "cookie_count": len(cookies),
             "expires_at": acc.get("expires_at")}
+
+
+@app.get("/admin/proxy-stats")
+def admin_proxy_stats(_=Depends(auth)):
+    return get_proxy_traffic_stats()
+
+
+@app.post("/admin/proxy-stats/reset")
+def admin_proxy_stats_reset(_=Depends(auth)):
+    reset_proxy_traffic_stats()
+    return {"ok": True}
 
 
 @app.post("/admin/relogin")

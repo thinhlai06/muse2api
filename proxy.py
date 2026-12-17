@@ -10,6 +10,67 @@ import socketserver
 import threading
 from urllib.parse import quote, unquote, urlsplit
 
+_TRAFFIC_LOCK = threading.Lock()
+_TRAFFIC_BY_HOST: dict[str, dict[str, int]] = {}
+MAX_TRACKED_HOSTS = 256
+
+
+def record_proxy_traffic(host: str, tx: int = 0, rx: int = 0, connect: bool = False) -> None:
+    """Accumulate per-hostname proxy bytes without storing paths, queries, or credentials."""
+    clean_host = (host or "unknown").strip().lower()
+    if not clean_host:
+        clean_host = "unknown"
+    with _TRAFFIC_LOCK:
+        entry = _TRAFFIC_BY_HOST.get(clean_host)
+        if entry is None:
+            if len(_TRAFFIC_BY_HOST) >= MAX_TRACKED_HOSTS:
+                clean_host = "_other"
+                entry = _TRAFFIC_BY_HOST.get(clean_host)
+            if entry is None:
+                entry = {"tx_bytes": 0, "rx_bytes": 0, "connects": 0}
+                _TRAFFIC_BY_HOST[clean_host] = entry
+        if tx > 0:
+            entry["tx_bytes"] += int(tx)
+        if rx > 0:
+            entry["rx_bytes"] += int(rx)
+        if connect:
+            entry["connects"] += 1
+
+
+def get_proxy_traffic_stats() -> dict:
+    with _TRAFFIC_LOCK:
+        total_tx = 0
+        total_rx = 0
+        by_host = {}
+        for host, counts in sorted(
+            _TRAFFIC_BY_HOST.items(),
+            key=lambda kv: kv[1]["tx_bytes"] + kv[1]["rx_bytes"],
+            reverse=True,
+        ):
+            tx = counts["tx_bytes"]
+            rx = counts["rx_bytes"]
+            total_tx += tx
+            total_rx += rx
+            by_host[host] = {
+                "tx_bytes": tx,
+                "rx_bytes": rx,
+                "total_bytes": tx + rx,
+                "connects": counts["connects"],
+            }
+        total = total_tx + total_rx
+        return {
+            "total_tx_bytes": total_tx,
+            "total_rx_bytes": total_rx,
+            "total_bytes": total,
+            "total_mb": round(total / (1024 * 1024), 3),
+            "by_host": by_host,
+        }
+
+
+def reset_proxy_traffic_stats() -> None:
+    with _TRAFFIC_LOCK:
+        _TRAFFIC_BY_HOST.clear()
+
 
 def normalize_server(value: str) -> str:
     """Accept HTTP or SOCKS5 proxy origins; credentials use separate fields."""
@@ -91,6 +152,10 @@ class _RelayHandler(socketserver.BaseRequestHandler):
         relay = self.server.relay
         client = self.request
         upstream = None
+        target_host = "unknown"
+        tx_bytes = 0
+        rx_bytes = 0
+        connected = False
         try:
             if not relay.track(client):
                 return
@@ -107,38 +172,46 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     return
             lines = bytes(head[:-4]).split(b"\r\n")
             method, target, version = lines[0].split(b" ", 2)
-            if method != b"CONNECT" and urlsplit(target.decode("ascii")).scheme != "http":
+            target_str = target.decode("ascii")
+            parsed_target = urlsplit(("//" if method == b"CONNECT" else "") + target_str)
+            target_host = parsed_target.hostname or "unknown"
+            if method != b"CONNECT" and parsed_target.scheme != "http":
                 return
             headers = [line for line in lines[1:]
                        if line.split(b":", 1)[0].lower() not in
                        (b"proxy-authorization", b"proxy-connection", b"connection")]
             if relay.scheme in ("socks5", "socks5h"):
-                parsed = urlsplit(("//" if method == b"CONNECT" else "") + target.decode("ascii"))
-                host = parsed.hostname
-                port = parsed.port or (443 if method == b"CONNECT" else 80)
-                if not host or parsed.username is not None or not 1 <= port <= 65535:
+                host = parsed_target.hostname
+                port = parsed_target.port or (443 if method == b"CONNECT" else 80)
+                if not host or parsed_target.username is not None or not 1 <= port <= 65535:
                     return
                 upstream = relay.connect_socks(host, port)
                 if not relay.track(upstream):
                     return
+                connected = True
                 if method == b"CONNECT":
                     client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 else:
-                    path = parsed.path or "/"
-                    if parsed.query:
-                        path += "?" + parsed.query
+                    path = parsed_target.path or "/"
+                    if parsed_target.query:
+                        path += "?" + parsed_target.query
                     request_line = b" ".join((method, path.encode("ascii"), version))
                     headers.append(b"Connection: close")
-                    upstream.sendall(b"\r\n".join([request_line, *headers]) + b"\r\n\r\n")
+                    raw_req = b"\r\n".join([request_line, *headers]) + b"\r\n\r\n"
+                    upstream.sendall(raw_req)
+                    tx_bytes += len(raw_req)
             else:
                 upstream = socket.create_connection(relay.address, timeout=15)
                 if not relay.track(upstream):
                     return
+                connected = True
                 if relay.authorization:
                     headers.append(b"Proxy-Authorization: " + relay.authorization)
                 if method != b"CONNECT":
                     headers.append(b"Connection: close")
-                upstream.sendall(b"\r\n".join([lines[0], *headers]) + b"\r\n\r\n")
+                raw_req = b"\r\n".join([lines[0], *headers]) + b"\r\n\r\n"
+                upstream.sendall(raw_req)
+                tx_bytes += len(raw_req)
             client.settimeout(30)
             upstream.settimeout(30)
             while not relay.closed:
@@ -147,7 +220,12 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     data = source.recv(65536)
                     if not data:
                         return
-                    (upstream if source is client else client).sendall(data)
+                    if source is client:
+                        tx_bytes += len(data)
+                        upstream.sendall(data)
+                    else:
+                        rx_bytes += len(data)
+                        client.sendall(data)
         except (OSError, ValueError, UnicodeError):
             # A failed proxy must never trigger a direct connection.
             try:
@@ -155,6 +233,8 @@ class _RelayHandler(socketserver.BaseRequestHandler):
             except OSError:
                 pass
         finally:
+            if connected or tx_bytes > 0 or rx_bytes > 0:
+                record_proxy_traffic(target_host, tx=tx_bytes, rx=rx_bytes, connect=connected)
             for sock in (client, upstream):
                 if sock:
                     relay.untrack(sock)
