@@ -678,6 +678,9 @@ class MuseEngine:
                     "*sentry.io*", "*datadoghq.com*", "*segment.io*",
                     "*doubleclick.net*", "*google-analytics.com*",
                     "*googletagmanager.com*", "*connect.facebook.net*",
+                    "*js.stripe.com*", "*m.stripe.network*",
+                    "*/api/falco*", "*/api/marketing/*",
+                    "*www.facebook.com*", "*content-autofill.googleapis.com*",
                 ]})
             except Exception:
                 pass
@@ -1443,27 +1446,108 @@ class MuseEngine:
                                 'windowsVirtualKeyCode': 27, 'nativeVirtualKeyCode': 27})
             time.sleep(0.1)  # Let the UI finish closing before the next interaction.
 
+    def _has_reusable_page(self, cookies: dict, account_id: str | None) -> bool:
+        if not account_id:
+            return False
+        resolver = getattr(self, "proxy_resolver", None)
+        local = self._ensure_local()
+        proxy = copy.deepcopy(
+            local.proxy_snapshot
+            if hasattr(local, "proxy_snapshot")
+            else resolver(account_id) if resolver else None
+        )
+        cookie_sig = self._cookie_sig(cookies)
+        if (
+            self.page is not None
+            and getattr(local, "proxy_config", None) == proxy
+            and getattr(local, "cookie_sig", None) == cookie_sig
+            and getattr(self, "current_acc_id", None) == account_id
+        ):
+            return True
+        lock = getattr(self, "_contexts_lock", None)
+        idle = getattr(self, "_idle_sessions", None)
+        if lock is not None and isinstance(idle, dict):
+            with lock:
+                parked = idle.get(account_id)
+                if (
+                    parked is not None
+                    and parked.get("proxy_config") == proxy
+                    and parked.get("cookie_sig") == cookie_sig
+                ):
+                    return True
+        return False
+
+    def _read_quota_from_current_page(self) -> dict:
+        try:
+            if self.page and self.page.js(self._DIALOG_OPEN_JS):
+                self._dismiss_quota_ui()
+        except Exception:  # noqa: BLE001
+            pass
+        self._quota_click(self._QUOTA_SETTINGS_JS, '找不到设置入口（Settings／設定／设置）')
+        self._quota_click(self._QUOTA_MENU_JS, '设置菜单未出现可识别的设置项')
+        deadline = time.monotonic() + 12.0
+        while True:
+            parsed = self._parse_quota(self.page.js(self._QUOTA_DIALOG_JS) or '')
+            if parsed['found']:
+                return parsed
+            if time.monotonic() >= deadline:
+                raise MuseGenerationError('额度面板未读到有效用量；旧缓存未覆盖')
+            time.sleep(0.2)
+
+    def _cleanup_quota_dialog_or_close(self) -> None:
+        if not self.page:
+            return
+        try:
+            self._dismiss_quota_ui()
+            deadline = time.monotonic() + 1.5
+            while True:
+                if not self.page.js(self._DIALOG_OPEN_JS):
+                    return
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.15)
+        except Exception:  # noqa: BLE001
+            pass
+        # Never leave a stuck/half-closed React dialog in the warm pool.
+        self._close_page()
+
     def quota(self, cookies: dict, expires: dict | None = None,
               account_id: str | None = None) -> dict:
-        """Read one account's quota in a fresh, disposable browser context."""
-        # Muse's Settings menu can remain in a half-closed React state after a read.
-        # A disposable context is slower, but prevents consecutive reads from
-        # inheriting stale UI and keeps account cookies strictly isolated.
-        self._close_page()
-        try:
-            self.ensure_page(cookies, expires, account_id=account_id, use_pool=False)
-            self._quota_click(self._QUOTA_SETTINGS_JS, '找不到设置入口（Settings／設定／设置）')
-            self._quota_click(self._QUOTA_MENU_JS, '设置菜单未出现可识别的设置项')
-            deadline = time.monotonic() + 12.0
-            while True:
-                parsed = self._parse_quota(self.page.js(self._QUOTA_DIALOG_JS) or '')
-                if parsed['found']:
-                    return parsed
-                if time.monotonic() >= deadline:
-                    raise MuseGenerationError('额度面板未读到有效用量；旧缓存未覆盖')
-                time.sleep(0.2)
-        finally:
+        """Read one account's quota, reusing its warm isolated context when possible.
+
+        Falls back once to a fresh cold context if a reused warm page hits stale React UI,
+        and closes the page if the Settings dialog refuses to dismiss cleanly.
+        """
+        if self.page is not None and (
+            account_id is None or getattr(self, "current_acc_id", None) != account_id
+        ):
             self._close_page()
+
+        reused = self._has_reusable_page(cookies, account_id)
+        try:
+            self.ensure_page(cookies, expires, account_id=account_id, use_pool=True)
+            parsed = self._read_quota_from_current_page()
+        except (MuseAuthError, MuseProxyError):
+            self._close_page()
+            raise
+        except Exception as warm_exc:
+            self._close_page()
+            if not reused:
+                raise
+            log.warning(
+                "热会话读取额度失败，回退至全新会话重试一次 (%s): %s",
+                account_id or "anonymous",
+                warm_exc,
+            )
+            try:
+                self.ensure_page(cookies, expires, account_id=account_id, use_pool=False)
+                parsed = self._read_quota_from_current_page()
+            except Exception:
+                self._close_page()
+                raise
+
+        self._cleanup_quota_dialog_or_close()
+        return parsed
 
     @staticmethod
     def _parse_quota(txt: str) -> dict:

@@ -8,11 +8,14 @@ import select
 import socket
 import socketserver
 import threading
+import time
 from urllib.parse import quote, unquote, urlsplit
 
 _TRAFFIC_LOCK = threading.Lock()
 _TRAFFIC_BY_HOST: dict[str, dict[str, int]] = {}
 MAX_TRACKED_HOSTS = 256
+PROXY_FLUSH_BYTES = 65536
+PROXY_FLUSH_INTERVAL_SEC = 2.0
 
 
 def record_proxy_traffic(host: str, tx: int = 0, rx: int = 0, connect: bool = False) -> None:
@@ -153,9 +156,34 @@ class _RelayHandler(socketserver.BaseRequestHandler):
         client = self.request
         upstream = None
         target_host = "unknown"
-        tx_bytes = 0
-        rx_bytes = 0
+        pending_tx = 0
+        pending_rx = 0
         connected = False
+        connect_recorded = False
+        last_flush = time.monotonic()
+
+        def flush_traffic(force: bool = False) -> None:
+            nonlocal pending_tx, pending_rx, connect_recorded, last_flush
+            now = time.monotonic()
+            need_connect = connected and not connect_recorded
+            if not force and not need_connect:
+                if pending_tx == 0 and pending_rx == 0:
+                    return
+                if (pending_tx + pending_rx) < PROXY_FLUSH_BYTES and (now - last_flush) < PROXY_FLUSH_INTERVAL_SEC:
+                    return
+            if need_connect or pending_tx > 0 or pending_rx > 0:
+                record_proxy_traffic(
+                    target_host,
+                    tx=pending_tx,
+                    rx=pending_rx,
+                    connect=need_connect,
+                )
+                pending_tx = 0
+                pending_rx = 0
+                if need_connect:
+                    connect_recorded = True
+                last_flush = now
+
         try:
             if not relay.track(client):
                 return
@@ -199,7 +227,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     headers.append(b"Connection: close")
                     raw_req = b"\r\n".join([request_line, *headers]) + b"\r\n\r\n"
                     upstream.sendall(raw_req)
-                    tx_bytes += len(raw_req)
+                    pending_tx += len(raw_req)
             else:
                 upstream = socket.create_connection(relay.address, timeout=15)
                 if not relay.track(upstream):
@@ -211,7 +239,8 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     headers.append(b"Connection: close")
                 raw_req = b"\r\n".join([lines[0], *headers]) + b"\r\n\r\n"
                 upstream.sendall(raw_req)
-                tx_bytes += len(raw_req)
+                pending_tx += len(raw_req)
+            flush_traffic(force=True)
             client.settimeout(30)
             upstream.settimeout(30)
             while not relay.closed:
@@ -221,11 +250,13 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     if not data:
                         return
                     if source is client:
-                        tx_bytes += len(data)
+                        pending_tx += len(data)
                         upstream.sendall(data)
                     else:
-                        rx_bytes += len(data)
+                        pending_rx += len(data)
                         client.sendall(data)
+                    flush_traffic()
+                flush_traffic()
         except (OSError, ValueError, UnicodeError):
             # A failed proxy must never trigger a direct connection.
             try:
@@ -233,8 +264,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
             except OSError:
                 pass
         finally:
-            if connected or tx_bytes > 0 or rx_bytes > 0:
-                record_proxy_traffic(target_host, tx=tx_bytes, rx=rx_bytes, connect=connected)
+            flush_traffic(force=True)
             for sock in (client, upstream):
                 if sock:
                     relay.untrack(sock)
