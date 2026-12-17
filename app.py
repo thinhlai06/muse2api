@@ -2634,11 +2634,13 @@ async def test_account(aid: str, _=Depends(auth)):
                 engine.start()
                 engine.refresh(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
                 synced = _sync_cookies(aid)
+                latest_acc = store.get_account(aid) or acc
                 quota = None
                 quota_error = None
                 try:  # Session validity and quota readability are independent results.
-                    quota = engine.quota(acc["cookies"],
-                                         acc.get("cookies_exp"), account_id=aid)
+                    quota = engine.quota(latest_acc["cookies"],
+                                         latest_acc.get("cookies_exp"), account_id=aid)
+                    _sync_cookies(aid)
                     if quota.get("found"):
                         quota["checked_at"] = int(time.time())
                         store.update_account(aid, quota=quota)
@@ -2706,7 +2708,7 @@ def admin_proxy_stats(_=Depends(auth)):
 @app.post("/admin/proxy-stats/reset")
 def admin_proxy_stats_reset(_=Depends(auth)):
     reset_proxy_traffic_stats()
-    return {"ok": True}
+    return {"ok": True, "stats": get_proxy_traffic_stats()}
 
 
 @app.post("/admin/relogin")
@@ -2744,6 +2746,7 @@ async def query_quota(aid: str, _=Depends(auth)):
         with GEN_LOCK, _account_operation(aid) as acc:
             engine.start()
             q = engine.quota(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
+            _sync_cookies(aid)
             if not q.get("found"):
                 raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
             q["checked_at"] = int(time.time())

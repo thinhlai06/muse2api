@@ -371,5 +371,73 @@ class ExtendedBlocklistAndWarmQuotaTests(unittest.TestCase):
         self.assertIsNone(eng.page)
 
 
+class AppQuotaCookieSyncTests(unittest.TestCase):
+    def test_test_account_passes_synced_cookies_to_quota_and_query_quota_syncs_rotated_cookies(self):
+        import asyncio
+        import atexit
+
+        os.environ.setdefault("MUSE2API_KEY", "test-only")
+        import app as muse_app
+
+        acc_state = {
+            "id": "acc-rot",
+            "label": "Rot",
+            "enabled": True,
+            "cookies": {"hatch_sess": "old-sess"},
+            "cookies_exp": {"hatch_sess": 1800000000},
+            "proxy": None,
+        }
+        quota_cookies_seen = []
+        sync_calls = []
+
+        def fake_get_account(aid):
+            if aid != "acc-rot":
+                return None
+            return {
+                **acc_state,
+                "cookies": dict(acc_state["cookies"]),
+                "cookies_exp": dict(acc_state["cookies_exp"]),
+            }
+
+        def fake_sync(aid):
+            sync_calls.append(aid)
+            acc_state["cookies"]["hatch_sess"] = "rotated-sess"
+            return 1
+
+        def fake_quota(cookies, expires=None, account_id=None):
+            quota_cookies_seen.append(dict(cookies))
+            return {"found": True, "weekly_used_pct": 12}
+
+        with patch.object(muse_app.store, "get_account", side_effect=fake_get_account), \
+             patch.object(muse_app.store, "update_account", return_value=acc_state), \
+             patch.object(muse_app.store, "mark", return_value=None), \
+             patch.object(muse_app, "_sync_cookies", side_effect=fake_sync), \
+             patch.object(muse_app.engine, "start", return_value=None), \
+             patch.object(muse_app.engine, "refresh", return_value=None), \
+             patch.object(muse_app.engine, "quota", side_effect=fake_quota), \
+             patch.object(muse_app.engine, "park_current_page", return_value=None):
+            res_test = asyncio.run(muse_app.test_account("acc-rot", None))
+            self.assertTrue(res_test["ok"])
+            self.assertEqual(
+                quota_cookies_seen[-1]["hatch_sess"],
+                "rotated-sess",
+                "test_account must pass refreshed/synced cookies to engine.quota()",
+            )
+
+            sync_calls.clear()
+            res_quota = asyncio.run(muse_app.query_quota("acc-rot", None))
+            self.assertEqual(res_quota["weekly_used_pct"], 12)
+            self.assertEqual(
+                sync_calls,
+                ["acc-rot"],
+                "query_quota must persist rotated cookies via _sync_cookies()",
+            )
+
+        reset_resp = muse_app.admin_proxy_stats_reset(None)
+        self.assertTrue(reset_resp.get("ok"))
+        self.assertIn("stats", reset_resp)
+        self.assertEqual(reset_resp["stats"]["total_bytes"], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
