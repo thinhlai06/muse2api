@@ -206,10 +206,13 @@ class AccountPoolManager:
 
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float | None = 60.0, record_use: bool = True) -> dict:
+                timeout: float | None = 60.0, record_use: bool = True,
+                stop_event: threading.Event | None = None) -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self.cond:
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise MuseGenerationError("请求已取消，停止等待空闲账号")
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     raise MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
@@ -483,24 +486,33 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         cur_cookies = cookies
         cur_exp = expires
         last_exc = None
+        pending_error = None
         leased_id = None
         slot_acquired = False
         healthy_done = False
+        deadline = time.monotonic() + max(1, timeout)
         try:
             slot_acquired = GEN_LOCK.acquire(timeout=timeout)
             if not slot_acquired:
-                q.put(("error", MuseGenerationError("等待对话并发槽位超时")))
+                pending_error = MuseGenerationError("等待对话并发槽位超时")
                 return
             for attempt in range(2):
                 if stop_event.is_set():
                     return
+                remaining = max(0.001, deadline - time.monotonic())
                 if attempt > 0:
-                    engine.close_current_page()
+                    try:
+                        engine.close_current_page()
+                    except Exception:
+                        pass
                     if leased_id:
                         ACCOUNT_POOL.release(leased_id)
                         leased_id = None
                     try:
-                        alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=timeout)
+                        alt = ACCOUNT_POOL.acquire(
+                            rotate=True, force_rotate=True,
+                            timeout=remaining, stop_event=stop_event,
+                        )
                     except Exception:
                         break
                     if not alt or alt["id"] == cur_id:
@@ -513,8 +525,19 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     cur_exp = alt.get("cookies_exp")
                     log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
                 elif cur_id:
-                    ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout)
+                    picked = ACCOUNT_POOL.acquire(
+                        preferred_id=cur_id,
+                        rotate=False,
+                        timeout=remaining,
+                        stop_event=stop_event,
+                    )
+                    if picked["id"] != cur_id:
+                        log.info("【对话避忙切号】原账号 %s 正忙，改用空闲账号 %s (%s)",
+                                 cur_id, picked.get("label"), picked["id"])
+                    cur_id = picked["id"]
                     leased_id = cur_id
+                    cur_cookies = picked["cookies"]
+                    cur_exp = picked.get("cookies_exp")
 
                 yielded = False
                 try:
@@ -527,8 +550,9 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if stop_event.is_set():
                         return
                     engine.start()
+                    chat_timeout = max(1, int(deadline - time.monotonic()))
                     for chunk in engine.chat_stream(
-                        cur_cookies, prompt, cur_exp, timeout,
+                        cur_cookies, prompt, cur_exp, chat_timeout,
                         account_id=cur_id, stop_event=stop_event,
                         reference_images=reference_images
                     ):
@@ -545,7 +569,10 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     last_exc = exc
                     if cur_id:
                         store.mark(cur_id, False, str(exc))
-                    engine.close_current_page()
+                    try:
+                        engine.close_current_page()
+                    except Exception:
+                        pass
                     if yielded:
                         break
                 except Exception as exc:
@@ -557,26 +584,32 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if yielded:
                         break
             if last_exc is not None:
-                q.put(("error", last_exc))
+                if leased_id and isinstance(last_exc, MuseGenerationError):
+                    store.mark(leased_id, True, f"助手超时: {str(last_exc)[:60]}")
+                pending_error = last_exc
         except Exception as exc:
-            q.put(("error", exc))
+            pending_error = exc
         finally:
             try:
                 if healthy_done and leased_id and not stop_event.is_set() and hasattr(engine, "park_current_page"):
                     engine.park_current_page(leased_id)
                 else:
                     engine.close_current_page()
-                if leased_id:
-                    ACCOUNT_POOL.release(leased_id)
             except Exception as exc:
                 log.warning("对话清理失败: %s", type(exc).__name__)
             finally:
                 try:
-                    _clear_account_proxy()
+                    if leased_id:
+                        ACCOUNT_POOL.release(leased_id)
                 finally:
-                    if slot_acquired:
-                        GEN_LOCK.release()
-                    q.put(("done", None))
+                    try:
+                        _clear_account_proxy()
+                    finally:
+                        if slot_acquired:
+                            GEN_LOCK.release()
+                        if pending_error is not None:
+                            q.put(("error", pending_error))
+                        q.put(("done", None))
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -1979,7 +2012,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = store.pick_account(rotate=True)
+    acc = store.pick_account(rotate=True, record_use=False)
     if not acc:
         raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
 
@@ -2059,16 +2092,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                 "choices": [],
                                 "usage": _chat_usage(prompt, "".join(raw_out))})
                 yield "data: [DONE]\n\n"
-                store.mark(acc_id, True, "")
             except MuseAuthError as exc:
-                store.mark(acc_id, False, str(exc))
                 yield _sse({"error": {"message": str(exc), "type": "auth_error", "code": 401}})
             except MuseGenerationError as exc:
-                store.mark(acc_id, True, f"助手超时: {str(exc)[:60]}")
-                try:
-                    engine.reset_thread()
-                except Exception:
-                    pass
                 yield _sse({"error": {"message": str(exc), "type": "server_error", "code": 502}})
             except Exception as exc:
                 yield _sse({"error": {"message": f"内部错误: {exc}", "type": "server_error", "code": 500}})
@@ -2162,7 +2188,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = store.pick_account(rotate=True)
+    acc = store.pick_account(rotate=True, record_use=False)
     if not acc:
         raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
 
