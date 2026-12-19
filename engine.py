@@ -683,6 +683,8 @@ class MuseEngine:
                     "*/api/falco*", "*/api/marketing/*",
                     "*www.facebook.com*", "*content-autofill.googleapis.com*",
                     "*update.googleapis.com*", "*fonts.googleapis.com*", "*fonts.gstatic.com*",
+                    "*fbthirdpartypixel.com*", "*analytics.tiktok.com*",
+                    "*tiktok.com/i18n/pixel*", "*business-api.tiktok.com*",
                 ]})
             except Exception:
                 pass

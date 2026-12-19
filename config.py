@@ -165,6 +165,10 @@ class Config:
     # 4. Proxy browser timezone override (IANA tz)
     proxy_timezone: str = field(
         default_factory=lambda: _env("MUSE2API_PROXY_TIMEZONE", "America/Los_Angeles").strip() or "America/Los_Angeles")
+    # 5. Disable eager browser warmup on startup by default (avoids spending 10-15 MB proxy GB
+    #    before any real request runs); set MUSE2API_WARMUP_BROWSER=1 to opt in (parks warm page).
+    warmup_browser: bool = field(
+        default_factory=lambda: _env("MUSE2API_WARMUP_BROWSER", "0").strip() == "1")
 
     @property
     def data_dir(self) -> str:

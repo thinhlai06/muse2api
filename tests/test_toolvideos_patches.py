@@ -60,6 +60,7 @@ class ConfigPatchTests(unittest.TestCase):
             self.assertFalse(cfg.strip_ref_text)
             self.assertTrue(cfg.bypass_media_cdn)
             self.assertEqual(cfg.proxy_timezone, "America/Los_Angeles")
+            self.assertFalse(cfg.warmup_browser)
 
     def test_config_env_toggles(self):
         with patch.dict(
@@ -68,6 +69,7 @@ class ConfigPatchTests(unittest.TestCase):
                 "MUSE2API_STRIP_REF_TEXT": "1",
                 "MUSE2API_BYPASS_MEDIA_CDN": "0",
                 "MUSE2API_PROXY_TIMEZONE": "America/New_York",
+                "MUSE2API_WARMUP_BROWSER": "1",
             },
             clear=False,
         ):
@@ -75,6 +77,7 @@ class ConfigPatchTests(unittest.TestCase):
         self.assertTrue(cfg.strip_ref_text)
         self.assertFalse(cfg.bypass_media_cdn)
         self.assertEqual(cfg.proxy_timezone, "America/New_York")
+        self.assertTrue(cfg.warmup_browser)
 
     def test_detect_chromium_finds_64bit_windows_edge(self):
         with tempfile.TemporaryDirectory(prefix="muse-tv-edge-") as tmp:
@@ -144,7 +147,7 @@ class PromptAndMetadataPatchTests(unittest.TestCase):
         self.assertEqual(app.REPO_SLUG, "thinhlai06/muse2api")
         self.assertEqual(app.REPO_URL, "https://github.com/thinhlai06/muse2api")
         meta = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(meta["version"], "1.6.15-tv.5")
+        self.assertEqual(meta["version"], "1.6.15-tv.6")
         self.assertEqual(meta["repo"], "https://github.com/thinhlai06/muse2api")
 
 

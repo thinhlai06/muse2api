@@ -3104,12 +3104,15 @@ async def run_keepalive_all(force: bool = False) -> dict:
 
 
 def _warmup_browser_sync():
-    """后台静默预热浏览器与首个可用账号的 WebSocket 隧道，使重启后首条请求也秒回。"""
+    """后台静默预热浏览器与首个可用账号的 WebSocket 隧道。默认关闭（MUSE2API_WARMUP_BROWSER=0）以避免唤醒即消耗 10-15 MB 代理流量。"""
+    if not getattr(CFG, "warmup_browser", False):
+        return
     if getattr(engine, "current_acc_id", None) and engine.page is not None:
         return
     if not GEN_LOCK.acquire(blocking=False):
         return
     acc = None
+    warmed_ok = False
     try:
         acc = ACCOUNT_POOL.acquire(rotate=False, timeout=0.1, record_use=False)
         log.info("【浏览器预热】正在后台预热账号 %s (%s) 的热备标签页...", acc.get("label"), acc["id"])
@@ -3117,12 +3120,16 @@ def _warmup_browser_sync():
         refreshed = _renew_and_persist(acc["id"], wake_vm=True, force=False) or acc
         engine.start()
         engine.ensure_page(refreshed["cookies"], refreshed.get("cookies_exp"), account_id=acc["id"])
+        warmed_ok = True
         log.info("【浏览器预热】账号 %s (%s) 热备标签页与 WebSocket 已就绪", acc.get("label"), acc["id"])
     except Exception as exc:  # noqa: BLE001
         log.warning("【浏览器预热】预热异常: %s", exc)
     finally:
-        # Warmup runs in a worker thread; do not retain its account reservation or page.
-        engine.close_current_page()
+        # Park a healthy warmed page into the reusable idle pool instead of discarding its HTTP cache.
+        if warmed_ok and acc and hasattr(engine, "park_current_page"):
+            engine.park_current_page(acc["id"])
+        else:
+            engine.close_current_page()
         _clear_account_proxy()
         if acc:
             ACCOUNT_POOL.release(acc["id"])

@@ -184,8 +184,43 @@ class VideoBlobAndViewerCapTests(unittest.TestCase):
                     self.assertIn("*update.googleapis.com*", urls)
                     self.assertIn("*fonts.googleapis.com*", urls)
                     self.assertIn("*fonts.gstatic.com*", urls)
+                    self.assertIn("*fbthirdpartypixel.com*", urls)
+                    self.assertIn("*analytics.tiktok.com*", urls)
+                    self.assertIn("*tiktok.com/i18n/pixel*", urls)
                 finally:
                     eng.close_current_page()
+
+    def test_warmup_browser_disabled_by_default_and_parks_page_when_opted_in(self):
+        import app
+
+        start_calls = []
+        ensure_calls = []
+        parked_ids = []
+        closed_calls = []
+        released_ids = []
+        fake_acc = {"id": "acc-warm-1", "label": "Warm", "cookies": {"hatch_sess": "s1"}}
+
+        with patch.object(app.CFG, "warmup_browser", False), \
+             patch.object(app.engine, "start", side_effect=lambda: start_calls.append(1)), \
+             patch.object(app.ACCOUNT_POOL, "acquire", side_effect=AssertionError("must not acquire when disabled")):
+            app._warmup_browser_sync()
+        self.assertEqual(start_calls, [])
+
+        with patch.object(app.CFG, "warmup_browser", True), \
+             patch.object(app.ACCOUNT_POOL, "acquire", return_value=fake_acc), \
+             patch.object(app.ACCOUNT_POOL, "release", side_effect=lambda aid: released_ids.append(aid)), \
+             patch.object(app, "_renew_and_persist", return_value=fake_acc), \
+             patch.object(app.engine, "start", side_effect=lambda: start_calls.append(1)), \
+             patch.object(app.engine, "ensure_page", side_effect=lambda *a, **kw: ensure_calls.append(kw.get("account_id"))), \
+             patch.object(app.engine, "park_current_page", side_effect=lambda aid: parked_ids.append(aid)), \
+             patch.object(app.engine, "close_current_page", side_effect=lambda: closed_calls.append(1)):
+            app._warmup_browser_sync()
+
+        self.assertEqual(len(start_calls), 1)
+        self.assertEqual(ensure_calls, ["acc-warm-1"])
+        self.assertEqual(parked_ids, ["acc-warm-1"])
+        self.assertEqual(closed_calls, [])
+        self.assertEqual(released_ids, ["acc-warm-1"])
 
 
 if __name__ == "__main__":
