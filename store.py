@@ -236,15 +236,21 @@ class Store:
         """选择可用账号：优先复用当前已预热的健康账号（减少切号重连耗时），每满 15 次或遇错自动轮转。
         exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用的账号）。"""
         with _LOCK:
-            live = [a for a in self.accounts if a.get("enabled", True) and a.get("cookies")]
-            if not live:
+            all_live = [a for a in self.accounts if a.get("enabled", True) and a.get("cookies")]
+            if not all_live:
                 return None
+            live = all_live
             blocked = set(exclude_ids or [])
             if exclude_id:
                 blocked.add(exclude_id)
             if blocked:
                 available = [a for a in live if a["id"] not in blocked]
                 if available:
+                    if exclude_ids is not None:
+                        # 并发模式下若存在健康账号正忙，宁可等待健康账号释放，也不把请求打给已失效(ok=False)的空闲账号导致误报 401
+                        healthy_avail = [a for a in available if a.get("ok") is not False]
+                        if not healthy_avail and any(a.get("ok") is not False for a in all_live):
+                            return None
                     live = available
                 elif exclude_ids is not None:
                     # 并发模式下要求避开所有繁忙账号，但当前无剩余空闲账号

@@ -207,7 +207,8 @@ class AccountPoolManager:
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
                 timeout: float | None = 60.0, record_use: bool = True,
-                stop_event: threading.Event | None = None) -> dict:
+                stop_event: threading.Event | None = None,
+                exclude_id: str | None = None) -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self.cond:
             while True:
@@ -225,19 +226,28 @@ class AccountPoolManager:
                         self.busy_accounts.add(account_id)
                         return acc
                 else:
-                    pref = preferred_id if preferred_id not in self.busy_accounts else None
+                    excluded = (
+                        self.busy_accounts
+                        if not exclude_id
+                        else (self.busy_accounts | {exclude_id})
+                    )
+                    pref = preferred_id if preferred_id not in excluded else None
                     acc = self.store.pick_account(
                         preferred_id=pref,
                         rotate=rotate,
                         force_rotate=force_rotate,
-                        exclude_ids=self.busy_accounts,
+                        exclude_ids=excluded,
                         record_use=record_use,
                     )
                     if acc:
                         self.busy_accounts.add(acc["id"])
                         return acc
 
-                live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
+                live = [
+                    a for a in self.store.accounts
+                    if a.get("enabled", True) and a.get("cookies")
+                    and (not exclude_id or a["id"] != exclude_id)
+                ]
                 if not live:
                     raise MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
 
@@ -490,21 +500,27 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         leased_id = None
         slot_acquired = False
         healthy_done = False
-        deadline = time.monotonic() + max(1, timeout)
+        budget_sec = max(1, int(timeout))
+        deadline = time.monotonic() + budget_sec
         try:
-            slot_acquired = GEN_LOCK.acquire(timeout=timeout)
+            slot_acquired = GEN_LOCK.acquire(timeout=budget_sec)
             if not slot_acquired:
                 pending_error = MuseGenerationError("等待对话并发槽位超时")
                 return
             for attempt in range(2):
                 if stop_event.is_set():
                     return
-                remaining = max(0.001, deadline - time.monotonic())
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if attempt == 0:
+                        pending_error = MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
+                    break
                 if attempt > 0:
                     try:
                         engine.close_current_page()
                     except Exception:
                         pass
+                    failed_id = cur_id
                     if leased_id:
                         ACCOUNT_POOL.release(leased_id)
                         leased_id = None
@@ -512,10 +528,11 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         alt = ACCOUNT_POOL.acquire(
                             rotate=True, force_rotate=True,
                             timeout=remaining, stop_event=stop_event,
+                            exclude_id=failed_id,
                         )
                     except Exception:
                         break
-                    if not alt or alt["id"] == cur_id:
+                    if not alt or alt["id"] == failed_id:
                         if alt:
                             leased_id = alt["id"]
                         break
@@ -549,8 +566,12 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                             cur_exp = refreshed.get("cookies_exp")
                     if stop_event.is_set():
                         return
+                    chat_remaining = deadline - time.monotonic()
+                    if chat_remaining <= 0:
+                        last_exc = MuseGenerationError("对话生成前已超出总超时预算")
+                        break
                     engine.start()
-                    chat_timeout = max(1, int(deadline - time.monotonic()))
+                    chat_timeout = max(1, int(chat_remaining))
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, chat_timeout,
                         account_id=cur_id, stop_event=stop_event,
@@ -583,7 +604,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         pass
                     if yielded:
                         break
-            if last_exc is not None:
+            if pending_error is None and last_exc is not None:
                 if leased_id and isinstance(last_exc, MuseGenerationError):
                     store.mark(leased_id, True, f"助手超时: {str(last_exc)[:60]}")
                 pending_error = last_exc
@@ -607,9 +628,15 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     finally:
                         if slot_acquired:
                             GEN_LOCK.release()
-                        if pending_error is not None:
-                            q.put(("error", pending_error))
-                        q.put(("done", None))
+                        if not stop_event.is_set():
+                            if pending_error is not None:
+                                q.put(("error", pending_error))
+                            q.put(("done", None))
+                        else:
+                            try:
+                                q.put_nowait(("done", None))
+                            except queue.Full:
+                                pass
 
     threading.Thread(target=worker, daemon=True).start()
 
