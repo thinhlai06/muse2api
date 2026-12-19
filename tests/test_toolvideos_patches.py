@@ -144,7 +144,7 @@ class PromptAndMetadataPatchTests(unittest.TestCase):
         self.assertEqual(app.REPO_SLUG, "thinhlai06/muse2api")
         self.assertEqual(app.REPO_URL, "https://github.com/thinhlai06/muse2api")
         meta = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(meta["version"], "1.6.15-tv.4")
+        self.assertEqual(meta["version"], "1.6.15-tv.5")
         self.assertEqual(meta["repo"], "https://github.com/thinhlai06/muse2api")
 
 

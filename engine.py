@@ -376,6 +376,7 @@ class MuseEngine:
             self.cfg.chromium,
             "--headless=new", "--no-sandbox", "--disable-gpu",
             "--disable-dev-shm-usage", "--disable-background-networking",
+            "--disable-component-update",
             "--no-first-run", "--no-default-browser-check",
             "--autoplay-policy=no-user-gesture-required",
             "--disable-quic",
@@ -681,6 +682,7 @@ class MuseEngine:
                     "*js.stripe.com*", "*m.stripe.network*",
                     "*/api/falco*", "*/api/marketing/*",
                     "*www.facebook.com*", "*content-autofill.googleapis.com*",
+                    "*update.googleapis.com*", "*fonts.googleapis.com*", "*fonts.gstatic.com*",
                 ]})
             except Exception:
                 pass
@@ -1618,11 +1620,13 @@ class MuseEngine:
         "  seen.add(el);"
         "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
+        "  var vSource = v && !v.currentSrc && !v.src ? v.querySelector('source') : null;"
+        "  var vUrl = v ? (v.currentSrc || v.src || (vSource ? (vSource.src || '') : '')) : '';"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
         "  var isVid = (tid || '').includes('video') || !!v;"
         "  var primary = isVid ? (v || img) : (img || v);"
-        "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
-        "  var wrap = el.querySelector('[data-hatch-video-wrapper]');"
+        "  var src = (primary === v && vUrl) ? vUrl : (primary ? (primary.currentSrc || primary.src || '') : '');"
+        "  var wrap = (el.matches && el.matches('[data-hatch-video-wrapper]') ? el : null) || el.querySelector('[data-hatch-video-wrapper]') || (el.closest ? el.closest('[data-hatch-video-wrapper]') : null);"
         "  if(src && !seen.has(src)){"
         "    seen.add(src);"
         "    list.push({"
@@ -1630,7 +1634,7 @@ class MuseEngine:
         "      hasVideo: !!v,"
         "      hasImg: !!img,"
         "      src: src,"
-        "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
+        "      vSrc: vUrl,"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
         "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,"
@@ -1843,6 +1847,8 @@ class MuseEngine:
         progress_sent = 0
         resent = False
         viewer_retry_at = 0.0
+        viewer_attempts: dict[str, int] = {}
+        viewer_exhausted_at: float | None = None
         option_clicks = 0
         option_txt, option_stable = "", 0
         option_retry_at = 0.0
@@ -1860,17 +1866,15 @@ class MuseEngine:
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
                 if expect == "video":
-                    # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
-                    # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
-                    # primary = v || img 会退回封面 img，src/w/h 全是静帧。
-                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）。
-                    # 2026-12-13 起新版页面在聊天里只画封面（data-hatch-video-wrapper，
-                    # <video> 要点开查看器才挂载）：这类附件先收为候选，真源由查看器取。
+                    # 2026-12-13+ 页面在聊天里可能只画视频封面（含 data-hatch-video-wrapper
+                    # 或 hatch-chat-attachment-presentation-video 里的 blob: 封面）：
+                    # 先收为候选，真源必须由查看器取回，绝不把封面静帧当视频交付。
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
                         or bool(a.get("videoWrapper"))
+                        or ("video" in tid and bool(src))
                     )
                 else:
                     is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
@@ -1899,10 +1903,14 @@ class MuseEngine:
                         stable_src, stable_n = check_src, 0
                     if stable_n >= 1:
                         return att
-                elif (expect == "video" and not check_src and att.get("videoWrapper")
+                elif (expect == "video" and not check_src
+                      and (att.get("videoWrapper") or "video" in (att.get("tid") or "").lower())
                       and src and src not in baseline_sources
+                      and viewer_attempts.get(src, 0) < 3
                       and time.time() >= viewer_retry_at):
                     # 聊天里只有封面：点开查看器取真正的 <video> 源，绝不拿封面冒充成品。
+                    # 每个封面最多尝试 3 次查看器，避免在 600s 超时期间反复点击重拉流量。
+                    viewer_attempts[src] = viewer_attempts.get(src, 0) + 1
                     viewer_retry_at = time.time() + 20.0
                     resolved = self._open_video_viewer(src)
                     if resolved:
@@ -1910,6 +1918,8 @@ class MuseEngine:
                         found.update({"vSrc": resolved["src"], "w": resolved["w"],
                                       "h": resolved["h"], "viewer": True})
                         return found
+                    if viewer_attempts[src] >= 3 and viewer_exhausted_at is None:
+                        viewer_exhausted_at = time.time()
             elapsed = time.time() - t_start
             cur_cnt = base_agent_cnt
             cur_txt = ""
@@ -2034,6 +2044,11 @@ class MuseEngine:
                     and elapsed >= 180.0 and time.time() - last_activity >= 90.0):
                 raise MuseGenerationError(
                     "Muse 未建立视频任务线程，页面在提交结束后持续无响应（已提前停止等待）")
+            if (expect == "video" and viewer_exhausted_at is not None
+                    and cur_cnt > base_agent_cnt and not has_stop
+                    and elapsed >= 90.0 and time.time() - viewer_exhausted_at >= 30.0):
+                raise MuseGenerationError(
+                    "视频附件已出现但连续多次无法从查看器读取可播放视频源（已提前停止等待）")
         return None
 
     # ---------------- 视频查看器 / 通道选项 ----------------
@@ -2044,22 +2059,28 @@ class MuseEngine:
       var img=[...document.querySelectorAll('img')].find(function(m){return (m.currentSrc||m.src||'')===src;});
       if(!img) return 'no-poster';
       var box=img.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
-      var b=img.closest('button,[role=button]');
-      if(!b||!box||!box.contains(b)) return 'no-button';
+      var b=img.closest('button,[role=button]')
+        || (box ? box.querySelector('button,[role=button]') : null)
+        || img.closest('[data-hatch-video-wrapper]')
+        || box;
+      if(!b) return 'no-button';
+      if(box && b!==box && !box.contains(b)) return 'no-button';
       if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
       b.click(); return 'clicked';
     })(%s)"""
     _VIEWER_VIDEO_JS = r"""(function(stale){
       var best=null;
       document.querySelectorAll('video').forEach(function(v){
-        var s=v.currentSrc||v.src||'';
+        var srcEl=!v.currentSrc&&!v.src?v.querySelector('source'):null;
+        var s=v.currentSrc||v.src||(srcEl?srcEl.src:'')||'';
         if(!s||stale.indexOf(s)!==-1) return;
         // 只认查看器对话框里的视频：聊天缩略图和侧栏历史预览里的 <video> 都不算
         if(!v.closest('[role=dialog],[aria-modal=true]')) return;
         if(!(v.videoWidth>0)||!(v.videoHeight>0)) return;
-        if(!(v.duration>0)||!isFinite(v.duration)) return;
+        var durOk=(v.duration>0&&isFinite(v.duration))||v.readyState>=2;
+        if(!durOk) return;
         var area=v.videoWidth*v.videoHeight;
-        if(!best||area>best.area) best={src:s,w:v.videoWidth,h:v.videoHeight,area:area,dur:v.duration};
+        if(!best||area>best.area) best={src:s,w:v.videoWidth,h:v.videoHeight,area:area,dur:isFinite(v.duration)?v.duration:0};
       });
       return JSON.stringify(best);
     })(%s)"""
