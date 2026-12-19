@@ -3125,15 +3125,17 @@ def _warmup_browser_sync():
     except Exception as exc:  # noqa: BLE001
         log.warning("【浏览器预热】预热异常: %s", exc)
     finally:
-        # Park a healthy warmed page into the reusable idle pool instead of discarding its HTTP cache.
-        if warmed_ok and acc and hasattr(engine, "park_current_page"):
-            engine.park_current_page(acc["id"])
-        else:
-            engine.close_current_page()
-        _clear_account_proxy()
-        if acc:
-            ACCOUNT_POOL.release(acc["id"])
-        GEN_LOCK.release()
+        try:
+            # Park a healthy warmed page into the reusable idle pool instead of discarding its HTTP cache.
+            if warmed_ok and acc and hasattr(engine, "park_current_page"):
+                engine.park_current_page(acc["id"])
+            else:
+                engine.close_current_page()
+        finally:
+            _clear_account_proxy()
+            if acc:
+                ACCOUNT_POOL.release(acc["id"])
+            GEN_LOCK.release()
 
 
 def _cleanup_storage_sync() -> dict:

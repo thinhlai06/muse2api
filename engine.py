@@ -627,7 +627,10 @@ class MuseEngine:
         local = self._ensure_local()
         relay = getattr(local, "proxy_relay", None)
         if relay:
-            relay.close()
+            try:
+                relay.close()
+            except Exception:
+                pass
             with self._contexts_lock:
                 self._proxy_relays.discard(relay)
             local.proxy_relay = None
